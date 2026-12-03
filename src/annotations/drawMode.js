@@ -21,6 +21,8 @@ import { t, tn } from '../i18n/index.js';
  */
 
 import { greatCircleMeters } from '../geoDistance.js';
+import { wrapLongitude } from '../geo/vector.js';
+import { formatDistanceText } from '../data/distanceFormat.js';
 
 export const DRAW_SHAPES = Object.freeze(['area', 'line', 'pin']);
 export const MIN_VERTICES = Object.freeze({ area: 3, line: 2, pin: 1 });
@@ -151,7 +153,7 @@ export function pathLengthM(vertices) {
  * measured 4,461 km² and reported its centre on the Greenwich meridian.
  *
  * Values may leave the [-180, 180] range on purpose — that is what "continuous"
- * means. Re-wrap with `wrapLongitude` before handing one back as a coordinate.
+ * means. Re-wrap with `rewrapLongitude` before handing one back as a coordinate.
  * @param {Array<{lon:number, lat:number}>} vertices
  */
 export function unwrapLongitudes(vertices) {
@@ -166,14 +168,14 @@ export function unwrapLongitudes(vertices) {
 }
 
 /** A continuous longitude brought back into [-180, 180]. */
-export function wrapLongitude(lon) {
+export function rewrapLongitude(lon) {
   if (!Number.isFinite(lon)) return lon;
   // A value already in range is returned UNCHANGED rather than pushed through
   // the modulo, which is only exact in binary for some inputs: 0.0005 came back
   // as 0.0004999999999881766. The seam is the only place the arithmetic is
   // needed, so it is the only place that pays for it.
   if (lon >= -180 && lon < 180) return lon;
-  const value = ((((lon + 180) % 360) + 360) % 360) - 180;
+  const value = wrapLongitude(lon);
   return Object.is(value, -0) ? 0 : value;
 }
 
@@ -198,7 +200,7 @@ export function ringCentroid(vertices) {
   if (!vertices?.length) return null;
   const ring = unwrapLongitudes(vertices);
   return {
-    lon: wrapLongitude(ring.reduce((s, v) => s + v.lon, 0) / ring.length),
+    lon: rewrapLongitude(ring.reduce((s, v) => s + v.lon, 0) / ring.length),
     lat: ring.reduce((s, v) => s + v.lat, 0) / ring.length,
   };
 }
@@ -207,17 +209,16 @@ export function ringCentroid(vertices) {
 export function formatMeasure(session) {
   if (!session) return '';
   if (session.shape === 'line') {
-    const m = pathLengthM(session.vertices);
-    // Round before the kilometre cut. 999.6 m was printed as "1000 m".
-    const whole = Math.round(m);
-    if (whole < 1000) return `${whole} m`;
-    return `${(m / 1000).toFixed(m >= 10000 ? 0 : 1)} km`;
+    return formatDistanceText(pathLengthM(session.vertices)) ?? '';
   }
   if (session.shape === 'area') {
     const m2 = ringAreaM2(session.vertices);
-    if (m2 >= 1e6) return `${(m2 / 1e6).toFixed(2)} km²`;
-    if (m2 >= 1e4) return `${(m2 / 1e4).toFixed(1)} ha`;
-    return `${Math.round(m2)} m²`;
+    // Round before each unit cut, as for a line. 9,999.6 m² was "10000 m²".
+    const whole = Math.round(m2);
+    const ha = (m2 / 1e4).toFixed(1);
+    if (whole < 1e4) return `${whole} m²`;
+    if (Number(ha) < 100) return `${ha} ha`;
+    return `${(m2 / 1e6).toFixed(2)} km²`;
   }
   return '';
 }

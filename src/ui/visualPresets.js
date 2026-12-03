@@ -1,11 +1,10 @@
 import { retroShader } from '../styles/retro.js';
 import { animeShader } from '../styles/anime.js';
 import { noirShader } from '../styles/noir.js';
-import { snowShader } from '../styles/snow.js';
 import { nightVisionShader } from '../styles/surveillance.js';
 import { thermalShader } from '../styles/thermal.js';
 import { BLOOM_INTENSITY_DEFAULT } from '../bloom.js';
-import { msg } from '../i18n/index.js';
+import { msg } from '../i18n/marker.js';
 
 /** Duration (ms) for shader intensity crossfade between style presets. */
 export const TRANSITION_DURATION_MS = 500;
@@ -16,18 +15,12 @@ export const STYLES = {
   thermal: thermalShader,
   anime: animeShader,
   noir: noirShader,
-  snow: snowShader,
 };
 
 /**
  * The tactical detection look: Dense at 75%.
  *
- * Owner playtest 2026-08-18: "detection mode… 75% weighted, with the 16% fade
- * and 5% outside, whatever we had. I want that as the default. It should just
- * happen." Fade and outside opacity live in GLOBAL_POST_DEFAULTS, so "whatever
- * we had" still needs nothing here — but they are 7% and 1% now, the outside
- * default having moved 5 → 3 → 1 as the owner locked final tuning after field trials (2026-08-24). What the quote asked for is the
- * baseline of the day, not the two numbers it happened to name.
+ * Fade and outside opacity live in GLOBAL_POST_DEFAULTS.
  *
  * ONE object, shared by the first-load baseline below, by every military style,
  * AND by the Contacts context mode (which OWNS detection while active and
@@ -47,8 +40,7 @@ export const GLOBAL_POST_DEFAULTS = {
   sharpen: { enabled: true, intensity: 49 },
   hudVariant: 'tactical',
   hudVisible: true,
-  // Detection is ON for EVERY style on a first run, Normal included (owner
-  // directive 2026-08-22: "detect should also be on by default"). It is the
+  // Detection is on for every style on a first run, Normal included. It is the
   // same preset object the military styles and Contacts already apply, so there
   // is one tactical look, not several that can drift.
   //
@@ -60,7 +52,7 @@ export const GLOBAL_POST_DEFAULTS = {
   // suppresses the military-style auto-enable for the rest of the session.
   detectionMode: MILITARY_DETECTION_PRESET.mode.toUpperCase(),
   detectionDensity: MILITARY_DETECTION_PRESET.densityPct,
-  detectionAllocation: 'ELASTIC',
+  detectionAllocation: 'WEIGHTED',
   detectionFadePct: 7,
   detectionOutsideOpacityPct: 1,
   celestialRing: false,
@@ -73,7 +65,7 @@ export const STYLE_PRESET_DEFAULTS = {
     sharpen: { enabled: true, intensity: 49 },
     styleParams: {
       retro: {
-        pixelation: 1.0,
+        pixelation: 3.5,
         distortion: 0,
         instability: 0.42,
       },
@@ -87,10 +79,10 @@ export const STYLE_PRESET_DEFAULTS = {
     sharpen: { enabled: true, intensity: 49 },
     styleParams: {
       surveillance: {
-        gain: 0.18,
-        bloom: 0.22,
-        scanlineStr: 0.96,
-        pixelation: 1.0,
+        gain: 0.24,
+        bloom: 0.16,
+        scanlineStr: 0.65,
+        pixelation: 1.5,
       },
     },
     hudVariant: 'tactical',
@@ -102,10 +94,10 @@ export const STYLE_PRESET_DEFAULTS = {
     sharpen: { enabled: true, intensity: 49 },
     styleParams: {
       thermal: {
-        sensitivity: 0.85,
-        bloom: 0.2,
+        sensitivity: 0.78,
+        bloom: 0.18,
         mode: 0.33,
-        pixelation: 1.0,
+        pixelation: 1.25,
       },
     },
     hudVariant: 'tactical',
@@ -156,5 +148,4 @@ export const STYLE_STATUS_LABELS = {
   thermal: msg('FLIR'),
   anime: msg('ANIME'),
   noir: msg('NOIR'),
-  snow: msg('SNOW'),
 };

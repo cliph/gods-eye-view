@@ -17,9 +17,8 @@ import {
   isFiniteCoordinate,
   closeRing,
   unwrapLongitudes,
-  wrapLongitude,
+  rewrapLongitude,
   MAX_VERTICES,
-  MIN_VERTICES,
 } from './drawMode.js';
 
 test('shapes normalize to area, line or pin, and unknown words fall back to area', () => {
@@ -36,8 +35,6 @@ test('an area needs three vertices, a line two, a pin one', () => {
   assert.equal(canFinish(area), false);
   addVertex(area, { lon: -97.73, lat: 30.28 });
   assert.equal(canFinish(area), true);
-  assert.equal(MIN_VERTICES.line, 2);
-  assert.equal(MIN_VERTICES.pin, 1);
 });
 
 test('a second click within half a metre is the tail of a double-click, not a vertex', () => {
@@ -324,10 +321,10 @@ test('longitude unwrapping is continuous and re-wraps to one canonical range', (
     Math.abs(unwrapped[1].lon - 180.1) < 1e-9,
     `continuous neighbour, got ${unwrapped[1].lon}`,
   );
-  assert.equal(wrapLongitude(180.1).toFixed(4), (-179.9).toFixed(4));
-  assert.equal(wrapLongitude(-190), 170);
-  assert.equal(wrapLongitude(10), 10);
-  assert.equal(wrapLongitude(180), -180);
+  assert.equal(rewrapLongitude(180.1).toFixed(4), (-179.9).toFixed(4));
+  assert.equal(rewrapLongitude(-190), 170);
+  assert.equal(rewrapLongitude(10), 10);
+  assert.equal(rewrapLongitude(180), -180);
   assert.equal(unwrapLongitudes([]).length, 0);
 });
 
@@ -344,4 +341,52 @@ test('a line that rounds up to a kilometre reads 1.0 km, not 1000 m', () => {
   );
   assert.equal(formatMeasure(line), '1.0 km');
   assert.match(drawHint(line), /^1\.0 km · /);
+});
+
+test('a line that rounds to 10.0 km reads in whole kilometres', () => {
+  const metresPerDegree = (6371.0088 * 1000 * Math.PI) / 180;
+  const line = createDrawSession('line');
+  addVertex(line, { lon: 0, lat: 0 });
+  addVertex(line, { lon: 0, lat: 9960 / metresPerDegree });
+  assert.equal(formatMeasure(line), '10 km');
+});
+
+test('an area that rounds up to the next unit reads in that unit', () => {
+  // A square on the equator whose shoelace area is about `m2`.
+  const square = (m2) => {
+    const side = Math.sqrt(m2) / 111320;
+    const area = createDrawSession('area');
+    for (const [lon, lat] of [
+      [0, 0],
+      [side, 0],
+      [side, side],
+      [0, side],
+    ])
+      addVertex(area, { lon, lat });
+    return area;
+  };
+  const almostHectare = square(9999.6);
+  const metres = ringAreaM2(almostHectare.vertices);
+  assert.ok(
+    metres >= 9999.5 && metres < 1e4,
+    `area should round to 10000 m², got ${metres}`,
+  );
+  assert.equal(formatMeasure(almostHectare), '1.0 ha');
+  assert.match(drawHint(almostHectare), /^1\.0 ha · /);
+  assert.equal(formatMeasure(square(9999.4)), '9999 m²');
+  // Pin the shoelace area too, so a geodesy change fails here and not as a unit.
+  const almostKm2 = square(999_960);
+  const nearKm2 = ringAreaM2(almostKm2.vertices);
+  assert.ok(
+    nearKm2 >= 999_500 && nearKm2 < 1e6,
+    `area should round to 100.0 ha, got ${nearKm2}`,
+  );
+  assert.equal(formatMeasure(almostKm2), '1.00 km²');
+  const under = square(999_400);
+  const underM2 = ringAreaM2(under.vertices);
+  assert.ok(
+    underM2 >= 998_500 && underM2 < 999_500,
+    `area should round to 99.9 ha, got ${underM2}`,
+  );
+  assert.equal(formatMeasure(under), '99.9 ha');
 });

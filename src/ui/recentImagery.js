@@ -1,29 +1,45 @@
 /**
- * Recent Imagery readout for the right rail (`#recent-imagery-panel`). The
- * body is a fixed stack in which no block changes height and no control
- * moves, whatever the state: box actions, a notice line, the strip of day
- * cards and its hint line, the selection bar (mode, the two slot rows),
- * opacity, SWAP and export, then a collapsed DETAILS card for every note and
- * hedge. Box actions, export and DETAILS are rail-card blocks and cards; the
- * strip and selection bar are this adapter's own keyed DOM. Source toggles
- * live on the data-panel row.
+ * Recent Imagery's list in Context. It reports layer presence and renders
+ * the box actions, notice, paged day list, selection bar, opacity, SWAP,
+ * export, and the collapsed DETAILS card for every note and
+ * hedge. The adapter computes the view from the layer's snapshot and renders
+ * the RecentImageryReadout component; box actions, export and DETAILS are
+ * rail-card blocks and cards. Source toggles live on the data-panel row.
  */
-import { formatNumber, msg, t, tn, translateKnown } from '../i18n/index.js';
-import { createRailCardBlocks } from './railCardBlocks.js';
-import { createRailCards } from './railCards.js';
-import { createImagerySplit } from './imagerySplit.js';
-import { createSlider } from './slider.js';
-import { createSegmentedControl } from './segmentedControl.js';
+import { h, nextTick, render as renderVue, watch } from 'vue';
+import {
+  formatNumber,
+  msg,
+  onLocaleChange,
+  t,
+  translateKnown,
+} from '../i18n/index.js';
+import { createImagerySplit, globeSplitTarget } from './imagerySplit.js';
+import RecentImageryReadout from './recentImagery/RecentImageryReadout.vue';
+import { listCardMemory } from './kit/ContextListCard.vue';
+import { setContextListPresence } from './contextLists.js';
 import {
   PRODUCTS,
+  boxKey,
   hhmm,
+  nonCrossingBoxes,
   wvsSnapshotUrl,
 } from '../layers/recentImagery/model.js';
 import { displayDay, displayMetres } from '../layers/recentImagery/display.js';
 import { formatQuantity } from './unitLabels.js';
-import { pointerOwnerName } from '../data/pointerOwnerNames.js';
+import { canvasOf, findFrame, findGlobe } from '../render/rendererOf.js';
+import { watchContextListBody } from './contextListBody.js';
 
-const PANEL_ID = 'recent-imagery-panel';
+/** Layer reads, which change nothing for the readout to show. */
+const LAYER_READS = new Set([
+  'getSnapshot',
+  'takePanelChanges',
+  'subscribe',
+  'setToolHandler',
+]);
+/** Changes a readout shows without a full render. */
+const LIGHT_CHANGES = new Set(['split', 'alpha', 'thumbnail']);
+
 const OVERVIEW_MIN_BOX_KM = 25;
 const ESRI_NOTE = msg('Imagery on Esri · Google 3D returns when cleared');
 
@@ -32,6 +48,7 @@ const ESRI_NOTE = msg('Imagery on Esri · Google 3D returns when cleared');
 const LAYER_NOTICES = new Set([
   ESRI_NOTE,
   msg('Box and images cleared'),
+  msg('Search cancelled'),
   msg('Esri map unavailable · no swipe'),
   msg('Swipe needs a globe map'),
   msg('Imagery stays on Esri · CLEAR to use Google 3D'),
@@ -43,7 +60,6 @@ const LAYER_NOTICES = new Set([
 // imageryBoxTool.js); fixed refusals there are msg() text for translateKnown.
 const TOO_LARGE = /^(Box|View) is ([\d,]+) km wide · limit ([\d,]+) km$/;
 const POLAR = /^Imagery stops at ±([\d.]+)° latitude$/;
-const POINTER_BUSY = /^(.+) is using the pointer — close it first$/;
 
 /**
  * The notice line in the UI language: notices and box refusals arrive in
@@ -61,11 +77,6 @@ export function localizeNotice(text) {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
       }),
-    });
-  const busy = POINTER_BUSY.exec(text);
-  if (busy)
-    return t('{owner} is using the pointer — close it first', {
-      owner: translateKnown(pointerOwnerName(busy[1])),
     });
   const tooLarge = TOO_LARGE.exec(text);
   if (!tooLarge) return translateKnown(text);
@@ -104,14 +115,13 @@ const PLACEHOLDERS = {
   present: msg('Loading'),
 };
 const KEY_STEPS = {
+  ArrowUp: (index) => index - 1,
+  ArrowDown: (index) => index + 1,
   ArrowLeft: (index) => index - 1,
   ArrowRight: (index) => index + 1,
   Home: () => 0,
   End: (index, total) => total - 1,
 };
-
-// Remounting must not reopen a panel the user already collapsed.
-const appearedDocuments = new WeakSet();
 
 const sensorLine = (product) =>
   PRODUCTS[product]
@@ -135,6 +145,20 @@ function coverageText(coverage) {
   return t('unknown');
 }
 
+/** A confirmed-empty side means partial coverage. An unanswered side leaves coverage unknown. */
+function shownCoverage(candidate, box) {
+  const { status, availableBoxes, emptyBoxes } = candidate.thumbnail ?? {};
+  const halves = nonCrossingBoxes(box).length;
+  if (emptyBoxes?.length && emptyBoxes.length < halves) return 'partial';
+  if (
+    status !== 'present' ||
+    !Array.isArray(availableBoxes) ||
+    availableBoxes.length >= halves
+  )
+    return candidate.coverage;
+  return 'unknown';
+}
+
 function cloudText(candidate) {
   if (candidate.thumbnail?.status === 'empty') return t('no imagery');
   if (!candidate.cloud) return t('cloud unknown');
@@ -145,10 +169,11 @@ function cloudText(candidate) {
     : t('{min}–{max}% cloud', { min, max });
 }
 
-function countText(snapshot) {
-  if (!snapshot.box) return t('NO BOX');
-  if (snapshot.searching) return t('SEARCHING');
-  return tn(snapshot.candidates.length, '{count} DAY', '{count} DAYS');
+/** The tab's count: the days found in the box, none before a search ends. */
+function dayCount(snapshot) {
+  return snapshot.box && !snapshot.searching
+    ? snapshot.candidates.length
+    : null;
 }
 
 /** The one-line hint under the strip: the next thing to do, per state. */
@@ -156,7 +181,10 @@ function hintText(snapshot) {
   if (snapshot.zoomToFit) return t('Zoom in or draw a smaller box');
   if (!snapshot.box) return t('Select a box or use the view');
   if (snapshot.searching) return t('Searching the last 30 days');
-  if (!snapshot.candidates.length) return t('No days to show for this box');
+  if (!snapshot.candidates.length)
+    return snapshot.error
+      ? t('Unavailable')
+      : t('No days to show for this box');
   const { mode, pins, shown } = snapshot;
   if (shown.swipe !== 'none') return t('Drag the divider · SWAP trades sides');
   if (mode === 'ab') {
@@ -186,20 +214,10 @@ function revealCard(scroller, card) {
   if (delta) scroller.scrollTop = (scroller.scrollTop || 0) + delta;
 }
 
-/** Depth-first search over `children`, for nodes the blocks module owns. */
-function findIn(root, predicate) {
-  for (const child of root?.children || []) {
-    if (predicate(child)) return child;
-    const inner = findIn(child, predicate);
-    if (inner) return inner;
-  }
-  return null;
-}
-
 /**
  * Mount the readout into the panel body.
- * @param {{ container: HTMLElement, layer: object, viewer?: object, tool?: object, createSplit?: Function, fetchImpl?: typeof fetch, createObjectUrl?: Function, revokeObjectUrl?: Function, requestRender?: Function }} deps
- * @returns {{ root: HTMLElement, exportImage: (slot?: 'a' | 'b') => Promise<boolean>, destroy: () => void } | null}
+ * @param {{ container: HTMLElement, layer: object, viewer?: object, tool?: object, createSplit?: Function, fetchImpl?: typeof fetch, createObjectUrl?: Function, revokeObjectUrl?: Function, requestRender?: Function, onPresence?: (state: ?{count: ?number}) => void }} deps
+ * @returns {{ root: HTMLElement, exportImage: (slot?: 'a' | 'b') => Promise<boolean>, update: () => void, destroy: () => void } | null}
  */
 export function createRecentImageryPanel({
   container,
@@ -210,175 +228,74 @@ export function createRecentImageryPanel({
   fetchImpl = globalThis.fetch?.bind(globalThis),
   createObjectUrl = (blob) => URL.createObjectURL(blob),
   revokeObjectUrl = (url) => URL.revokeObjectURL(url),
-  requestRender = () => viewer?.scene?.requestRender?.(),
+  requestRender = () => findFrame(viewer)?.requestRender('recent-imagery'),
+  onPresence = (state) => setContextListPresence('recent-imagery', state),
 } = {}) {
   const document = container?.ownerDocument;
   if (!document?.createElement || !layer) return null;
-  const panel = document.getElementById?.(PANEL_ID) || null;
-  const count = document.getElementById?.(`${PANEL_ID}-count`) || null;
+  // The readout follows the layer through the layer panel, which calls
+  // `update` on its next frame after the layer invalidates it. The readout's
+  // own actions show at once: each layer call it makes applies what the call
+  // changed before the handler goes on (a key moves the focus, then scrolls
+  // to it).
+  const source = layer;
+  layer = new Proxy(source, {
+    get(target, key) {
+      const value = target[key];
+      if (typeof value !== 'function' || LAYER_READS.has(key)) return value;
+      return (...args) => {
+        const result = value.apply(target, args);
+        applyChanges();
+        return result;
+      };
+    },
+  });
 
   const listeners = [];
   const listen = (target, type, handler, options) => {
     target.addEventListener(type, handler, options);
     listeners.push([target, type, handler, options]);
   };
-  const el = (tag, className, parent, text) => {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text != null) node.textContent = text;
-    parent?.appendChild(node);
-    return node;
-  };
-  const set = (node, key, value) => {
-    if (node[key] !== value) node[key] = value;
-  };
-  const attribute = (node, key, value) => {
-    if (node.getAttribute(key) !== value) node.setAttribute(key, value);
-  };
-  const toggle = (node, name, on) => {
-    if (node.classList.contains(name) !== Boolean(on))
-      node.classList.toggle(name, Boolean(on));
-  };
-
-  // ---- build: every block exists from the start, in its final order ----
-  const root = el('section', 'recent-imagery-readout');
-  root.setAttribute('aria-label', t('Recent imagery'));
-
-  const actionsHost = el('div', 'ri-block ri-actions-row', root);
-  actionsHost.id = 'ri-actions';
-  const actions = createRailCardBlocks({
-    container: actionsHost,
-    cardId: 'recent-imagery',
-    onParams: () => {},
-  });
-
-  // The notice line: the text, and ZOOM IN in a fixed slot at its right end
-  // (reserved, never removed, whenever there is nothing to fit).
-  const notice = el('div', 'ri-block ri-line ri-notice', root);
-  notice.id = 'ri-notice';
-  const noticeText = el('span', 'ri-notice-text', notice);
-  noticeText.id = 'ri-notice-text';
-  noticeText.setAttribute('role', 'status');
-  noticeText.setAttribute('aria-live', 'polite');
-  const zoomIn = el(
-    'button',
-    'data-toggle-chip ri-zoom-in',
-    notice,
-    t('ZOOM IN'),
-  );
-  zoomIn.id = 'ri-zoom-in';
-  zoomIn.type = 'button';
-  zoomIn.title = t('Fly in until the view fits the 1,000 km limit');
-
-  const strip = el('div', 'ri-block ri-strip', root);
-  strip.id = 'ri-strip';
-  strip.tabIndex = 0;
-  strip.setAttribute('role', 'listbox');
-  strip.setAttribute('aria-orientation', 'horizontal');
-  strip.setAttribute(
-    'aria-label',
-    t('Imagery days, newest first · arrows move, S or A and B pin'),
-  );
-  strip.setAttribute('aria-keyshortcuts', 'A B S');
-  const stripEmpty = el('div', 'ri-strip-empty', strip);
-
-  const hint = el('div', 'ri-block ri-line ri-hint', root);
-  hint.id = 'ri-hint';
-
-  const selection = el('section', 'ri-block ri-selection', root);
-  selection.id = 'ri-selection';
-  selection.setAttribute('aria-label', t('On the map'));
-  const modeGroup = el('div', 'gev-segmented ri-mode', selection);
-  modeGroup.id = 'ri-mode';
-  modeGroup.setAttribute('role', 'radiogroup');
-  modeGroup.setAttribute('aria-label', t('Mode'));
-  const modeButtons = new Map(
-    MODE_LABELS.map(([mode, label]) => {
-      const node = el('button', 'gev-segment ri-mode-btn', modeGroup);
-      node.type = 'button';
-      node.textContent = t(label);
-      node.dataset.mode = mode;
-      node.setAttribute('role', 'radio');
-      return [mode, node];
-    }),
-  );
-  const modeControl = createSegmentedControl({
-    buttons: modeButtons.values(),
-    valueOf: (button) => button.dataset.mode,
-    onChange: (mode) => layer.setMode(mode),
-    keyboard: 'arrows',
-    keyTarget: modeGroup,
-    readValue: () => snapshot.mode,
-    listen,
-  });
-  const slotRows = {};
-  for (const slotId of ['a', 'b']) {
-    const row = el('div', 'ri-slot', selection);
-    row.id = `ri-slot-${slotId}`;
-    const tag = el('span', 'ri-slot-tag', row);
-    const value = el('span', 'ri-slot-value', row);
-    const unpin = el('button', 'data-toggle-chip ri-unpin', row, '×');
-    unpin.type = 'button';
-    unpin.id = `ri-unpin-${slotId}`;
-    unpin.dataset.unpin = slotId;
-    slotRows[slotId] = { row, tag, value, unpin };
-  }
-
-  const controls = el('div', 'ri-block ri-controls', root);
-  controls.id = 'ri-controls';
-  const opacityLabel = el('label', 'ri-opacity-label', controls);
-  el('span', '', opacityLabel, t('OPACITY'));
-  const opacityValue = el('span', 'ri-opacity-value', opacityLabel, '100%');
-  const opacity = createSlider({
-    documentRef: document,
-    className: 'ri-opacity',
-    min: '0',
-    max: '100',
-    step: '1',
-    value: '100',
-    ariaLabel: t('Imagery opacity'),
-  });
-  opacity.id = 'ri-opacity';
-  controls.appendChild(opacity);
-  opacityLabel.htmlFor = 'ri-opacity';
-  // Its slot is always there; it is only usable while a swipe is live.
-  const swap = el('button', 'data-toggle-chip ri-swap', controls, t('SWAP'));
-  swap.id = 'ri-swap';
-  swap.type = 'button';
-  swap.title = t('Trade the two sides of the divider');
-  const exportHost = el('div', 'ri-exports', controls);
-  const exports = createRailCardBlocks({
-    container: exportHost,
-    cardId: 'recent-imagery',
-    onParams: () => {},
-  });
-
-  const detailsHost = el('div', 'ri-details', root);
-  detailsHost.id = 'ri-details';
-  let detailsOpen = false;
-  const details = createRailCards({
-    container: detailsHost,
-    document,
-    cardClassName: 'ri-details-card',
-    onOpen: () => {
-      detailsOpen = !detailsOpen;
-      render();
-      // After the render: preserveScroll() puts the old position back.
-      if (detailsOpen) revealCard(container, detailsHost.children[0]);
-    },
-  });
-
-  container.appendChild(root);
 
   // ---- state ------------------------------------------------------------
-  const cards = new Map();
-  let stripKeys = '';
   let snapshot = layer.getSnapshot();
   let split = null;
   let splitSignature = '';
   let exportError = null;
   const exporting = new Set();
   let destroyed = false;
+  let detailsOpen = false;
+  let stripKeys = '';
+  // Days whose thumbnail has been shown: their image stays, hidden when gone.
+  const imaged = new Set();
+
+  // Painted only while displayed (contextListBody.js); either way a full render.
+  const body = watchContextListBody(container, 'recent-imagery', () =>
+    render(),
+  );
+
+  // The readout patches synchronously, so it can be measured at once. Once
+  // destroyed nothing paints: a late export would mount it again.
+  const paint = ({ force = false } = {}) => {
+    if (destroyed || body.defer(force)) return;
+    renderVue(
+      h(RecentImageryReadout, {
+        view: buildView(),
+        modes: MODE_LABELS,
+        onOpenDetails,
+        onDrawArea,
+        onSetMode: (mode) => layer.setMode(mode),
+      }),
+      container,
+    );
+  };
+  paint({ force: true });
+  const root = container.lastElementChild;
+  // The list card's page and page size: the days on it get thumbnails.
+  const page = listCardMemory('recent-imagery');
+  const zoomIn = root.querySelector('#ri-zoom-in');
+  const swap = root.querySelector('#ri-swap');
+  const opacity = root.querySelector('#ri-opacity');
 
   /**
    * The body is the scroll container and no render may move it: a
@@ -395,8 +312,15 @@ export function createRecentImageryPanel({
   }
 
   // ---- box actions ------------------------------------------------------
-  function renderActions() {
-    actions.update([
+  /** The list's draw action: start the box tool, as SELECT BOX does. */
+  function onDrawArea() {
+    if (destroyed || !tool || tool.isActive()) return;
+    exportError = null;
+    tool.start();
+  }
+
+  function actionsView() {
+    return [
       {
         id: 'box',
         type: 'actions',
@@ -405,6 +329,7 @@ export function createRecentImageryPanel({
             id: 'select-box',
             label: t('SELECT BOX'),
             title: t('Drag a box on the map (Esc cancels)'),
+            pressed: Boolean(snapshot.toolActive),
             onClick: () => {
               exportError = null;
               if (tool?.isActive()) tool.cancel('toggle');
@@ -432,140 +357,53 @@ export function createRecentImageryPanel({
           },
         ],
       },
-    ]);
-    const selectBox = findIn(
-      actionsHost,
-      (node) => node.dataset?.actionId === 'select-box',
-    );
-    if (selectBox) {
-      attribute(
-        selectBox,
-        'aria-pressed',
-        String(Boolean(snapshot.toolActive)),
-      );
-      toggle(selectBox, 'active', snapshot.toolActive);
-    }
+    ];
   }
 
   // ---- notice -----------------------------------------------------------
-  function renderNotice() {
+  function noticeView() {
     const warning = snapshot.boxError || snapshot.error || exportError;
     const text = localizeNotice(
       warning || snapshot.notice || (snapshot.borrowedEsri ? ESRI_NOTE : ''),
     );
-    set(noticeText, 'textContent', text);
-    attribute(noticeText, 'title', text);
-    toggle(notice, 'warn', Boolean(warning));
-    toggle(notice, 'info', !warning && Boolean(text));
-    // ZOOM IN only for the oversized box or view the notice is showing.
-    const fit = Boolean(snapshot.zoomToFit);
-    toggle(notice, 'has-action', fit);
-    toggle(zoomIn, 'is-reserved', !fit);
-    set(zoomIn, 'disabled', !fit);
-    attribute(zoomIn, 'aria-hidden', String(!fit));
+    return {
+      text,
+      warn: Boolean(warning),
+      info: !warning && Boolean(text),
+      // ZOOM IN only for the oversized box or view the notice is showing.
+      fit: Boolean(snapshot.zoomToFit),
+    };
   }
 
-  // ---- strip ------------------------------------------------------------
-  function buildCard(candidate) {
-    const card = el('div', 'ri-card');
-    card.dataset.key = candidate.key;
-    card.setAttribute('role', 'option');
-    const entry = { card, image: null, imageUrl: null };
-    entry.thumb = el('div', 'ri-thumb', card);
-    entry.placeholder = el('span', 'ri-thumb-text', entry.thumb);
-    entry.flag = el('span', 'ri-card-flag', entry.thumb);
-    entry.start = el('span', 'ri-card-start', entry.thumb, t('START HERE'));
-    entry.date = el('div', 'ri-card-date', card);
-    entry.sensor = el('div', 'ri-card-sensor', card);
-    entry.cloud = el('div', 'ri-card-cloud', card);
-    const chips = el('div', 'ri-card-chips', card);
-    entry.chips = {};
-    for (const slotId of ['a', 'b']) {
-      const chip = el('button', 'data-toggle-chip ri-chip', chips);
-      chip.type = 'button';
-      chip.tabIndex = -1;
-      chip.dataset.slot = slotId;
-      entry.chips[slotId] = chip;
-    }
-    cards.set(candidate.key, entry);
-    return card;
-  }
-
-  function updateCard(candidate, index) {
-    const entry = cards.get(candidate.key);
-    if (!entry) return;
-    const { card } = entry;
+  // ---- days -------------------------------------------------------------
+  function cardView(candidate, index) {
     const day = displayDay(candidate.day);
     const ab = snapshot.mode === 'ab';
-    set(card, 'id', `ri-card-${index}`);
     const focused = index === snapshot.focusIndex;
-    toggle(card, 'focused', focused);
-    attribute(card, 'aria-selected', String(focused));
-    toggle(card, 'pinned', Boolean(candidate.pinned));
-    toggle(card, 'preview', Boolean(candidate.preview));
     const status = candidate.thumbnail?.status || 'unknown';
     const objectUrl = candidate.thumbnail?.objectUrl || null;
     const shown = status === 'present' && Boolean(objectUrl);
-    if (shown && !entry.image) {
-      entry.image = el('img', 'ri-thumb-img');
-      entry.image.alt = '';
-      entry.image.decoding = 'async';
-      entry.thumb.insertBefore(entry.image, entry.thumb.children[0] || null);
-    }
-    if (entry.image && entry.imageUrl !== (shown ? objectUrl : null)) {
-      entry.imageUrl = shown ? objectUrl : null;
-      entry.image.src = entry.imageUrl || '';
-    }
-    if (entry.image) set(entry.image, 'hidden', !shown);
-    set(entry.placeholder, 'hidden', shown);
-    set(
-      entry.placeholder,
-      'textContent',
-      PLACEHOLDERS[status] ? t(PLACEHOLDERS[status]) : t('Checking'),
-    );
-    if (entry.thumb.dataset.status !== status)
-      entry.thumb.dataset.status = status;
+    if (shown) imaged.add(candidate.key);
     const flag = candidate.preview
       ? t('PREVIEW')
       : candidate.pending
         ? t('LOADING')
         : '';
-    set(entry.flag, 'textContent', flag);
-    set(entry.flag, 'hidden', !flag);
     const recommended = snapshot.recommended?.key === candidate.key;
-    set(entry.start, 'hidden', !recommended);
-    if (recommended)
-      set(
-        entry.start,
-        'title',
-        t(
-          START_HERE_TITLES[snapshot.recommended.reason] ||
-            msg('Newest day with imagery for this box'),
-        ),
-      );
-    set(entry.date, 'textContent', day);
-    set(entry.sensor, 'textContent', sensorLine(candidate.product));
-    set(entry.cloud, 'textContent', cloudText(candidate));
     const empty = status === 'empty';
-    for (const slotId of ['a', 'b']) {
-      const chip = entry.chips[slotId];
+    const chips = ['a', 'b'].map((slotId) => {
       const live = slotId === 'a' || ab;
-      const on = candidate.pinned === slotId && live;
-      const label = slotId === 'a' ? (ab ? 'A' : t('SHOW')) : 'B';
-      set(chip, 'textContent', label);
-      set(chip, 'disabled', empty || !live);
-      toggle(chip, 'active', on);
-      toggle(chip, 'is-reserved', !live);
-      attribute(chip, 'aria-pressed', String(on));
-      attribute(chip, 'aria-hidden', String(!live));
-      attribute(
-        chip,
-        'aria-label',
-        ab
+      return {
+        slot: slotId,
+        label: slotId === 'a' ? (ab ? 'A' : t('SHOW')) : 'B',
+        disabled: empty || !live,
+        active: candidate.pinned === slotId && live,
+        reserved: !live,
+        ariaLabel: ab
           ? t('Pin {day} as {slot}', { day, slot: slotId.toUpperCase() })
           : t('Show {day}', { day }),
-      );
-    }
+      };
+    });
     const state = candidate.pinned
       ? ab
         ? t('pinned {slot}', { slot: candidate.pinned.toUpperCase() })
@@ -575,96 +413,94 @@ export function createRecentImageryPanel({
       : candidate.preview
         ? t('preview')
         : '';
-    attribute(
-      card,
-      'aria-label',
-      [
+    return {
+      key: candidate.key,
+      focused,
+      pinned: Boolean(candidate.pinned),
+      preview: Boolean(candidate.preview),
+      status,
+      image: imaged.has(candidate.key)
+        ? { src: shown ? objectUrl : '', hidden: !shown }
+        : null,
+      placeholder: PLACEHOLDERS[status]
+        ? t(PLACEHOLDERS[status])
+        : t('Checking'),
+      flag,
+      start: recommended
+        ? t(
+            START_HERE_TITLES[snapshot.recommended.reason] ||
+              msg('Newest day with imagery for this box'),
+          )
+        : '',
+      date: day,
+      sensor: sensorLine(candidate.product),
+      cloud: cloudText(candidate),
+      chips,
+      ariaLabel: [
         day,
         sensorLine(candidate.product),
         cloudText(candidate),
         ...[recommended ? t('start here') : '', state].filter(Boolean),
       ].join(' · '),
-    );
+    };
   }
 
-  function renderStrip() {
+  function stripView() {
     const candidates = snapshot.candidates;
-    const keys = candidates.map((candidate) => candidate.key).join('|');
-    if (keys !== stripKeys) {
-      stripKeys = keys;
-      const wanted = new Set(candidates.map((candidate) => candidate.key));
-      for (const [key, entry] of [...cards]) {
-        if (wanted.has(key)) continue;
-        entry.card.remove();
-        cards.delete(key);
-      }
-      candidates.forEach((candidate, index) => {
-        const node = cards.get(candidate.key)?.card || buildCard(candidate);
-        if (strip.children[index] !== node)
-          strip.insertBefore(node, strip.children[index] || null);
-      });
-    }
-    candidates.forEach(updateCard);
-    set(
-      stripEmpty,
-      'textContent',
-      candidates.length
-        ? ''
-        : !snapshot.box
-          ? t('No box')
-          : snapshot.searching
-            ? t('Searching')
-            : snapshot.hiddenCount
-              ? t('Every day is empty here')
-              : !snapshot.sources.hls && !snapshot.sources.viirs
-                ? t('Sources off')
-                : t('No imagery'),
-    );
-    set(stripEmpty, 'hidden', candidates.length > 0);
-    if (candidates[snapshot.focusIndex])
-      attribute(
-        strip,
-        'aria-activedescendant',
-        `ri-card-${snapshot.focusIndex}`,
-      );
-    else strip.removeAttribute('aria-activedescendant');
-    toggle(strip, 'searching', snapshot.searching);
-    set(hint, 'textContent', hintText(snapshot));
-    attribute(hint, 'title', hint.textContent);
+    // A day that leaves the list loses its image with its row.
+    const keys = new Set(candidates.map((candidate) => candidate.key));
+    for (const key of imaged) if (!keys.has(key)) imaged.delete(key);
+    // With no box the list offers the box tool itself; while it draws, the
+    // list says how.
+    const draw = !candidates.length && !snapshot.box && !snapshot.toolActive;
+    const failed = Boolean(snapshot.box && snapshot.error);
+    return {
+      cards: candidates.map(cardView),
+      state: candidates.length
+        ? 'ready'
+        : snapshot.searching
+          ? 'loading'
+          : failed
+            ? 'failed'
+            : 'empty',
+      tone: snapshot.searching ? 'loading' : failed ? 'unavailable' : 'nominal',
+      draw: draw
+        ? { label: t('Draw an area to see recent passes ›'), disabled: !tool }
+        : null,
+      empty: !snapshot.box
+        ? t('Drag a box on the map (Esc cancels)')
+        : snapshot.hiddenCount
+          ? t('Every day is empty here')
+          : !snapshot.sources.hls && !snapshot.sources.viirs
+            ? t('Sources off')
+            : t('No imagery'),
+    };
   }
 
-  /**
-   * Keyboard only: slide the strip until the focused card is in view. Only
-   * `strip.scrollLeft` moves — `scrollIntoView` would also scroll the body.
-   */
-  function scrollFocusedIntoView() {
-    const focus = snapshot.candidates[snapshot.focusIndex];
-    const card = focus ? cards.get(focus.key)?.card : null;
-    const left = Number(card?.offsetLeft) || 0;
-    const width = Number(card?.offsetWidth) || 0;
-    const viewLeft = Number(strip.scrollLeft) || 0;
-    const viewWidth = Number(strip.clientWidth) || 0;
-    if (!width || !viewWidth) return;
-    if (left < viewLeft) strip.scrollLeft = left;
-    else if (left + width > viewLeft + viewWidth)
-      strip.scrollLeft = left + width - viewWidth;
-  }
-
+  /** Tell the layer which days the list's page shows. */
   function reportVisibleRange() {
-    const width = Number(strip.clientWidth) || 0;
-    if (!width || !snapshot.candidates.length) return;
-    const left = Number(strip.scrollLeft) || 0;
-    let first = null;
-    let last = null;
-    snapshot.candidates.forEach((candidate, index) => {
-      const card = cards.get(candidate.key)?.card;
-      const start = Number(card?.offsetLeft) || 0;
-      const end = start + (Number(card?.offsetWidth) || 0);
-      if (!card || end < left || start > left + width) return;
-      first ??= index;
-      last = index;
-    });
-    if (first !== null) layer.setVisibleRange(first, last);
+    const total = snapshot.candidates.length;
+    if (destroyed || !total) return;
+    const pages = Math.ceil(total / page.size);
+    const first = Math.min(page.page, pages - 1) * page.size;
+    layer.setVisibleRange(first, Math.min(total, first + page.size) - 1);
+  }
+  const stopPaging = watch(
+    () => [page.page, page.size],
+    () => reportVisibleRange(),
+  );
+
+  /** Keyboard only: turn to the page with day `index` and focus its row. */
+  async function focusRow(index) {
+    page.page = Math.floor(index / page.size);
+    const key = snapshot.candidates[index]?.key;
+    await nextTick();
+    const row = [...root.querySelectorAll('.ri-card')].find(
+      (card) => card.dataset.key === key,
+    );
+    const button = row?.querySelector('.ri-card-open');
+    button?.focus({ preventScroll: true });
+    button?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }
 
   // ---- selection bar ----------------------------------------------------
@@ -677,21 +513,13 @@ export function createRecentImageryPanel({
     return null;
   }
 
-  function renderSelection() {
+  function slotsView() {
     const { mode } = snapshot;
-    set(selection.dataset, 'mode', mode);
-    modeControl.update(mode, { rovingFocus: true });
     const ab = mode === 'ab';
-    for (const slotId of ['a', 'b']) {
-      const { row, tag, value, unpin } = slotRows[slotId];
+    return ['a', 'b'].map((slotId) => {
       const basemapRow = slotId === 'b' && !ab;
       const image = basemapRow ? null : slotImage(slotId);
       const pinned = Boolean(image && !image.preview);
-      set(
-        tag,
-        'textContent',
-        ab ? slotId.toUpperCase() : slotId === 'a' ? t('IMAGE') : t('VS'),
-      );
       let text = t('Not set');
       if (basemapRow) text = t('Basemap');
       else if (image?.label)
@@ -706,29 +534,20 @@ export function createRecentImageryPanel({
         ]
           .filter(Boolean)
           .join(' · ');
-      set(value, 'textContent', text);
-      attribute(value, 'title', text);
-      const lit = basemapRow
-        ? mode === 'basemap'
-        : Boolean(image) && !image.sourceOff;
-      set(
-        row.dataset,
-        'state',
-        pinned ? 'pinned' : image ? 'preview' : 'empty',
-      );
-      toggle(row, 'lit', lit);
-      set(unpin, 'disabled', !pinned);
-      toggle(unpin, 'is-reserved', !pinned);
-      attribute(unpin, 'aria-hidden', String(!pinned));
-      attribute(
-        unpin,
-        'aria-label',
-        ab
+      return {
+        id: slotId,
+        tag: ab ? slotId.toUpperCase() : slotId === 'a' ? t('IMAGE') : t('VS'),
+        text,
+        lit: basemapRow
+          ? mode === 'basemap'
+          : Boolean(image) && !image.sourceOff,
+        state: pinned ? 'pinned' : image ? 'preview' : 'empty',
+        pinned,
+        unpinLabel: ab
           ? t('Unpin {slot}', { slot: slotId.toUpperCase() })
           : t('Unpin the image'),
-      );
-      set(unpin, 'title', unpin.getAttribute('aria-label'));
-    }
+      };
+    });
   }
 
   // ---- opacity and export -----------------------------------------------
@@ -739,20 +558,12 @@ export function createRecentImageryPanel({
     return image?.candidate && !image.sourceOff ? image.candidate : null;
   }
 
-  function renderControls() {
-    const anything = Boolean(snapshot.shown.a || snapshot.shown.b);
-    set(opacity, 'disabled', !anything);
-    const alphaValue = String(Math.round(snapshot.alpha * 100));
-    if (opacity.value !== alphaValue) opacity.value = alphaValue;
-    set(opacityValue, 'textContent', `${alphaValue}%`);
-    const swipe = snapshot.comparison.active;
-    toggle(swap, 'is-reserved', !swipe);
-    set(swap, 'disabled', !swipe);
-    attribute(swap, 'aria-hidden', String(!swipe));
-    toggle(swap, 'active', swipe && snapshot.swapped);
-    attribute(swap, 'aria-pressed', String(swipe && snapshot.swapped));
+  function exportsView() {
     const ab = snapshot.mode === 'ab';
-    exports.update([
+    const crossing = Boolean(
+      snapshot.box && snapshot.box.west > snapshot.box.east,
+    );
+    return [
       {
         id: 'export',
         type: 'actions',
@@ -761,22 +572,17 @@ export function createRecentImageryPanel({
           label: ab
             ? t('EXPORT {slot}', { slot: slotId.toUpperCase() })
             : t('EXPORT'),
-          title: ab
-            ? t('Download {slot} as a PNG', { slot: slotId.toUpperCase() })
-            : t('Download the image as a PNG'),
-          disabled: !exportTarget(slotId) || exporting.has(slotId),
+          title: crossing
+            ? t('Select one side of the dateline')
+            : ab
+              ? t('Download {slot} as a PNG', { slot: slotId.toUpperCase() })
+              : t('Download the image as a PNG'),
+          disabled: crossing || !exportTarget(slotId) || exporting.has(slotId),
+          reserved: slotId === 'b' ? !ab : undefined,
           onClick: () => void exportImage(slotId),
         })),
       },
-    ]);
-    const exportB = findIn(
-      exportHost,
-      (node) => node.dataset?.actionId === 'export-b',
-    );
-    if (exportB) {
-      toggle(exportB, 'is-reserved', !ab);
-      attribute(exportB, 'aria-hidden', String(!ab));
-    }
+    ];
   }
 
   // ---- details ----------------------------------------------------------
@@ -809,7 +615,9 @@ export function createRecentImageryPanel({
           }),
         );
       times.push(
-        t('Coverage {coverage}', { coverage: coverageText(focus.coverage) }),
+        t('Coverage {coverage}', {
+          coverage: coverageText(shownCoverage(focus, snapshot.box)),
+        }),
       );
       lines.push({ id: 'acquired', text: times.join(' · ') });
       (focus.granules || []).forEach((granule, index) => {
@@ -852,10 +660,10 @@ export function createRecentImageryPanel({
     return lines;
   }
 
-  function renderDetails() {
+  function detailsView() {
     const hidden = snapshot.hiddenCount;
     const showing = snapshot.showUnavailable;
-    details.update([
+    return [
       {
         id: 'details',
         title: t('Details'),
@@ -882,7 +690,43 @@ export function createRecentImageryPanel({
           },
         ],
       },
-    ]);
+    ];
+  }
+
+  function onOpenDetails() {
+    detailsOpen = !detailsOpen;
+    render();
+    // After the render: preserveScroll() puts the old position back.
+    if (detailsOpen)
+      revealCard(container, root.querySelector('#ri-details > [data-card-id]'));
+  }
+
+  function buildView() {
+    return {
+      hidden: !snapshot.enabled,
+      mode: snapshot.mode,
+      actions: actionsView(),
+      notice: noticeView(),
+      strip: stripView(),
+      hint: hintText(snapshot),
+      slots: slotsView(),
+      alpha: String(Math.round(snapshot.alpha * 100)),
+      opacityEnabled: Boolean(snapshot.shown.a || snapshot.shown.b),
+      swap: {
+        live: Boolean(snapshot.comparison.active),
+        pressed: Boolean(snapshot.comparison.active && snapshot.swapped),
+      },
+      exports: exportsView(),
+      details: detailsView(),
+      // A preview or the box tool to undo: Esc is the readout's, not
+      // Context's (which would clear its pick with the same key press).
+      ownsEscape: Boolean(
+        snapshot.preview.key ||
+        snapshot.preview.pending ||
+        snapshot.toolActive ||
+        tool?.isActive(),
+      ),
+    };
   }
 
   // ---- divider ----------------------------------------------------------
@@ -911,8 +755,7 @@ export function createRecentImageryPanel({
     }
     if (!live || split || destroyed) return;
     split = createSplit({
-      scene: viewer?.scene,
-      parent: document.body,
+      scene: globeSplitTarget(findGlobe(viewer)),
       initialValue: snapshot.split,
       id: 'recent-imagery-split-line',
       handleClass: 'recent-imagery-split-handle',
@@ -933,7 +776,7 @@ export function createRecentImageryPanel({
           right: rightPercent,
         }),
       getViewportWidth: () =>
-        Number(viewer?.scene?.canvas?.clientWidth) ||
+        Number(canvasOf(viewer)?.clientWidth) ||
         Number(document.documentElement?.clientWidth) ||
         0,
       onChange: (value) => layer.setSplit(value),
@@ -942,35 +785,27 @@ export function createRecentImageryPanel({
     split?.setValue(snapshot.split);
   }
 
-  // ---- panel ------------------------------------------------------------
+  // ---- presence ---------------------------------------------------------
+  // With no box there is nothing to count, and the tab says why.
   function renderPanel() {
-    const hidden = !snapshot.enabled;
-    if (panel) set(panel, 'hidden', hidden);
-    set(root, 'hidden', hidden);
-    if (count) set(count, 'textContent', hidden ? '' : countText(snapshot));
-    if (hidden || !panel || appearedDocuments.has(document)) return;
-    appearedDocuments.add(document);
-    // First appearance opens the panel unless a stored or shared collapse
-    // choice exists (marked by the panel chrome when it restored the state).
-    const preference = panel.dataset?.collapsedPreference;
-    if (
-      panel.classList.contains('collapsed') &&
-      (preference === undefined || preference === 'default')
-    )
-      panel.querySelector?.(`[data-collapse-target="${PANEL_ID}"]`)?.click();
+    onPresence(
+      !snapshot.enabled
+        ? null
+        : snapshot.box
+          ? !snapshot.searching && !snapshot.candidates.length && snapshot.error
+            ? { count: null, reason: t('Unavailable') }
+            : { count: dayCount(snapshot) }
+          : { count: null, reason: t('no area') },
+    );
   }
 
   function render() {
     if (destroyed) return;
+    // The strip a full render showed: thumbnails for it take the short path.
+    stripKeys = snapshot.candidates.map((candidate) => candidate.key).join('|');
     preserveScroll(() => {
-      set(root.dataset, 'mode', snapshot.mode);
       renderPanel();
-      renderActions();
-      renderNotice();
-      renderStrip();
-      renderSelection();
-      renderControls();
-      renderDetails();
+      paint();
       renderSplit();
       reportVisibleRange();
     });
@@ -979,10 +814,11 @@ export function createRecentImageryPanel({
   // ---- export -----------------------------------------------------------
   async function exportImage(slotId = 'a') {
     const candidate = exportTarget(slotId);
-    if (!candidate || !snapshot.box || exporting.has(slotId)) return false;
+    if (destroyed || !candidate || !snapshot.box || exporting.has(slotId))
+      return false;
     exporting.add(slotId);
     exportError = null;
-    preserveScroll(renderControls);
+    preserveScroll(paint);
     // The snapshot is plate carrée: keep the box's degree aspect, with the
     // longer side at the size limit.
     const size = longerSideKm(snapshot.boxSizeKm) > 25 ? 2048 : 1024;
@@ -1030,23 +866,18 @@ export function createRecentImageryPanel({
       return false;
     } finally {
       exporting.delete(slotId);
-      if (!destroyed)
-        preserveScroll(() => {
-          renderControls();
-          renderNotice();
-        });
+      if (!destroyed) preserveScroll(paint);
     }
   }
 
   // ---- input ------------------------------------------------------------
-  /** Escape clears the preview, then cancels the box tool, then blurs. */
+  /** Escape clears the preview, then cancels the box tool. */
   function escape() {
     if (layer.clearPreview()) return true;
     if (tool?.isActive()) {
       tool.cancel('escape');
       return true;
     }
-    strip.blur();
     return false;
   }
 
@@ -1063,13 +894,11 @@ export function createRecentImageryPanel({
     const card = target?.closest?.('.ri-card');
     if (chip && card) {
       if (!chip.disabled) pin(chip.dataset.slot, card.dataset.key);
-      strip.focus({ preventScroll: true });
       return;
     }
-    if (card) {
+    if (card && target.closest('.ri-card-open')) {
       exportError = null;
       layer.preview(card.dataset.key);
-      strip.focus({ preventScroll: true });
       return;
     }
     if (target?.closest?.('.ri-swap') && !swap.disabled) {
@@ -1088,22 +917,31 @@ export function createRecentImageryPanel({
     if (event.target === opacity) layer.setAlpha(Number(opacity.value) / 100);
   });
 
-  listen(strip, 'keydown', (event) => {
-    const total = snapshot.candidates.length;
-    const index = snapshot.focusIndex || 0;
-    const focus = snapshot.candidates[index];
+  listen(root, 'keydown', (event) => {
     if (event.key === 'Escape') {
-      event.preventDefault();
-      escape();
+      // An outer handler (Context, on the way down) took this Esc already.
+      if (
+        !event.defaultPrevented &&
+        (snapshot.preview.key || snapshot.preview.pending || tool?.isActive())
+      ) {
+        event.preventDefault();
+        escape();
+      }
       return;
     }
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      // Enter is a click on the focused card; key repeat must not re-fire.
-      if (focus && !event.repeat) layer.preview(focus.key);
-      return;
-    }
+    // On a day's row: letters pin it, arrows move to the next day. Focus can
+    // rest on the row itself, where the list card puts it after a row is
+    // replaced (a day found empty).
+    const card =
+      event.target?.closest?.('.ri-card') ??
+      event.target?.closest?.('[data-list-key]')?.querySelector?.('.ri-card');
+    if (!card || event.ctrlKey || event.metaKey || event.altKey) return;
+    const total = snapshot.candidates.length;
+    const index = snapshot.candidates.findIndex(
+      (candidate) => candidate.key === card.dataset.key,
+    );
+    const day = snapshot.candidates[index];
+    if (!day) return;
     const letter = String(event.key || '').toLowerCase();
     const slotId =
       letter === 'a' || (letter === 's' && snapshot.mode !== 'ab')
@@ -1113,82 +951,81 @@ export function createRecentImageryPanel({
           : null;
     if (slotId) {
       event.preventDefault();
-      if (!event.repeat && focus && focus.thumbnail?.status !== 'empty')
-        pin(slotId, focus.key);
+      if (!event.repeat && day.thumbnail?.status !== 'empty')
+        pin(slotId, day.key);
       return;
     }
     const step = KEY_STEPS[event.key];
-    if (!step || !total) return;
+    if (!step) return;
     event.preventDefault();
-    layer.focus(Math.max(0, Math.min(total - 1, step(index, total))));
-    preserveScroll(scrollFocusedIntoView);
+    const next = Math.max(0, Math.min(total - 1, step(index, total)));
+    layer.focus(next);
+    void focusRow(next);
   });
-
-  listen(root, 'keydown', (event) => {
-    if (event.key === 'Escape' && event.target !== strip) {
-      if (
-        snapshot.preview.key ||
-        snapshot.preview.pending ||
-        tool?.isActive()
-      ) {
-        event.preventDefault();
-        escape();
-      }
-    }
-  });
-
-  listen(strip, 'scroll', reportVisibleRange, { passive: true });
 
   // ---- wiring -----------------------------------------------------------
   layer.setToolHandler?.(() => {
     if (tool?.isActive()) tool.cancel('layer');
   });
-  const unsubscribe = layer.subscribe((next, reason) => {
+  /**
+   * Show what the layer changed since the readout last looked: the divider's
+   * place, the opacity or a thumbnail without a full render, anything else
+   * with one.
+   */
+  function applyChanges() {
     if (destroyed) return;
-    snapshot = next || layer.getSnapshot();
-    if (reason === 'split') {
-      split?.setValue(snapshot.split);
-    } else if (reason === 'alpha') {
-      preserveScroll(renderControls);
-    } else if (
-      reason === 'thumbnail' &&
-      snapshot.candidates.map((candidate) => candidate.key).join('|') ===
-        stripKeys
-    ) {
-      // A probe that emptied a day hides its card; only an unchanged strip
-      // takes this in-place path.
-      preserveScroll(() => {
-        snapshot.candidates.forEach(updateCard);
-        renderDetails();
-      });
-    } else {
+    const changes =
+      typeof source.takePanelChanges === 'function'
+        ? source.takePanelChanges()
+        : new Set(['state']);
+    if (!changes?.size) return;
+    const previousBox = snapshot.box;
+    snapshot = source.getSnapshot();
+    // Another box starts its list on the first page.
+    if (
+      previousBox !== snapshot.box &&
+      (previousBox ? boxKey(previousBox) : '') !==
+        (snapshot.box ? boxKey(snapshot.box) : '')
+    )
+      page.page = 0;
+    if (changes.has('split')) split?.setValue(snapshot.split);
+    const keys = snapshot.candidates
+      .map((candidate) => candidate.key)
+      .join('|');
+    if (
+      [...changes].some((change) => !LIGHT_CHANGES.has(change)) ||
+      (changes.has('thumbnail') && keys !== stripKeys)
+    )
       render();
-    }
-  });
+    // A probe that emptied a day hides its card; only an unchanged strip
+    // takes this in-place path, without the divider or visible range.
+    else if (changes.has('alpha') || changes.has('thumbnail'))
+      preserveScroll(paint);
+  }
+  // The readout's text is translated here; show it again in a new locale.
+  const offLocale = onLocaleChange(render);
   render();
 
   return {
     root,
     exportImage,
+    update: applyChanges,
     destroy() {
       if (destroyed) return;
       destroyed = true;
-      unsubscribe();
+      stopPaging();
+      body.disconnect();
+      offLocale();
       layer.setToolHandler?.(null);
       split?.destroy();
       split = null;
       for (const [target, type, handler, options] of listeners.splice(0))
         target.removeEventListener(type, handler, options);
-      for (const entry of cards.values()) {
-        if (entry.image) entry.image.src = '';
-      }
-      cards.clear();
-      actions.destroy();
-      exports.destroy();
-      details.destroy();
-      root.remove();
-      if (count) count.textContent = '';
-      if (panel) panel.hidden = true;
+      for (const image of root.querySelectorAll('.ri-thumb-img'))
+        image.src = '';
+      imaged.clear();
+      renderVue(null, container);
+      onPresence(null);
     },
   };
 }
